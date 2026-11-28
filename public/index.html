@@ -6310,11 +6310,11 @@ function buildSimpleItinerary(t){
         label=/^dinner/i.test(nm)||(!isNaN(hr)&&hr>=16)?'Dinner':'Lunch';
       }
       seen.add(clean.toLowerCase());
-      items.push({kind:'place',label,name:clean,nameZh:a.nameZh||'',address:a.address||'',url:mapUrl({...a,name:clean},city)});
+      items.push({kind:'place',label,name:clean,nameZh:a.nameZh||'',address:a.address||'',url:mapUrl({...a,name:clean},city),_a:a,_city:city});
     });
 
     if(moveAfterSightseeing)items.push({kind:'plain',text:moveAfterSightseeing});
-    if(stay)items.push({kind:'stay',name:stay.name,nameZh:stay.nameZh||'',address:stay.address||'',url:mapUrl({name:stay.name,googleMapsUrl:''},stay.city||city)});
+    if(stay)items.push({kind:'stay',name:stay.name,nameZh:stay.nameZh||'',address:stay.address||'',url:mapUrl({name:stay.name,googleMapsUrl:''},stay.city||city),_a:stay,_city:stay.city||city});
     if(isLast)items.push({kind:'plain',text:'Departure from '+(stayName||city.split(',')[0].trim())+' to '+(meta.homeCity||'home')});
     if(!items.length)items.push({kind:'plain',text:'Free day'});
     const dt=d.date?new Date(d.date+'T12:00:00').toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short'}):'';
@@ -6334,7 +6334,8 @@ function buildSimpleItinerary(t){
     days:out,
     notes:[
       'Opening days and hours change — check each attraction\'s closure day (many museums close on Mondays) before you go.',
-      'Each Google Maps link opens a search for that place; the pin can be saved to your own map.'
+      'Each Google Maps link opens a search for that place; the pin can be saved to your own map.',
+      'Addresses are AI-supplied — confirm them against the Google Maps link before relying on them.'
     ]
   };
 }
@@ -6446,6 +6447,60 @@ function openSimpleItin(){
   window._simpleItinModel=buildSimpleItinerary(tripData);
   $('simple-itin-body').innerHTML=simpleItinHtml(window._simpleItinModel);
   $('simple-itin-modal').classList.add('open');
+  fillSimpleItinAddresses();
+}
+
+// Looks up a street address for every place on the list that doesn't have
+// one (activities never carry an address from generation — only hotels do),
+// in one AI call per batch, and saves the results back onto the trip so
+// they're only ever looked up once. The download button is held until done
+// so a file is never exported half-filled.
+async function fillSimpleItinAddresses(){
+  if(window._simpleItinBusy)return;
+  const m=window._simpleItinModel;
+  const targets=[];
+  m.days.forEach(d=>d.items.forEach(it=>{if((it.kind==='place'||it.kind==='stay')&&!it.address&&it._a)targets.push(it);}));
+  if(!targets.length)return;
+  const btn=$('simple-itin-dl'),st=$('simple-itin-status');
+  window._simpleItinBusy=true;
+  if(btn)btn.disabled=true;
+  if(st)st.textContent='⏳ Looking up addresses…';
+  const country=(tripData.destinations||[]).join(', ');
+  let filled=0;
+  try{
+    for(let b=0;b<targets.length;b+=30){
+      const batch=targets.slice(b,b+30);
+      const prompt=`Give the street address for each numbered place, written in English the way it would be typed into Google Maps (street number and name, district, city, postcode if you know it). Trip region: ${country}.
+If you don't know the exact street number, give the best street- or area-level address you are confident of — never invent a number. Use an empty string only if you truly don't know where it is.
+${batch.map((it,i)=>`${i+1}. ${it.name} — ${it._city||''}`).join('\n')}
+Return ONLY valid JSON mapping each number to its address, e.g. {"1":"218 Anren Street, Huangpu District, Shanghai 200010","2":""} — no markdown, no other text.`;
+      let map=null;
+      for(let attempt=0;attempt<2&&!map;attempt++){
+        try{
+          let c=(await silentCallAI(prompt)).replace(/<think>[\s\S]*?<\/think>/gi,'').replace(/^```json\s*/i,'').replace(/^```\s*/,'').replace(/```\s*$/,'').trim();
+          const js=c.indexOf('{'),je=c.lastIndexOf('}');
+          if(js<0||je<0)continue;
+          c=c.slice(js,je+1);
+          try{map=JSON.parse(c);}catch(e){map=JSON.parse(repairJSON(c));}
+        }catch(e){map=null;}
+      }
+      if(!map)continue;
+      batch.forEach((it,i)=>{
+        const addr=String(map[String(i+1)]||'').replace(/\s+/g,' ').trim();
+        if(!addr)return;
+        it.address=addr;
+        if(it._a&&!it._a.address)it._a.address=addr;
+        filled++;
+      });
+    }
+    if(filled){try{saveTrip(tripData);}catch(e){}}
+  }catch(e){console.error('fillSimpleItinAddresses:',e);}
+  window._simpleItinBusy=false;
+  if(window._simpleItinModel===m&&$('simple-itin-modal').classList.contains('open')){
+    $('simple-itin-body').innerHTML=simpleItinHtml(m);
+  }
+  if(btn)btn.disabled=false;
+  if(st)st.textContent=filled?`✓ ${filled} address${filled>1?'es':''} added`:(targets.length?'⚠ Could not look up addresses — the Maps links still work':'');
 }
 function closeSimpleItin(){$('simple-itin-modal').classList.remove('open');}
 function downloadSimpleItinDocx(){
@@ -9050,7 +9105,8 @@ CRITICAL: Return ONLY valid JSON — no markdown.
     <div id="simple-itin-body" style="overflow-y:auto;flex:1;border:1px solid var(--border);border-radius:6px;padding:.9rem 1.1rem;background:#fff;margin:.5rem 0 .7rem"></div>
     <div class="modal-actions">
       <button class="btn btn-ghost btn-sm" onclick="closeSimpleItin()">Close</button>
-      <button class="btn btn-teal btn-sm" onclick="downloadSimpleItinDocx()">📄 Download Word (.docx)</button>
+      <span id="simple-itin-status" style="font-size:.68rem;color:var(--ink-ll);margin-right:auto"></span>
+      <button class="btn btn-teal btn-sm" id="simple-itin-dl" onclick="downloadSimpleItinDocx()">📄 Download Word (.docx)</button>
     </div>
   </div>
 </div>
