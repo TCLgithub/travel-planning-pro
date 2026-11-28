@@ -880,6 +880,7 @@ a{color:inherit;text-decoration:none}.muted{color:var(--ink-ll);font-size:.72rem
           <div class="act-drop-menu">
             <button onclick="printTab('itin');closeDropdowns()">📥 PDF</button>
             <button onclick="exportWord('itin');closeDropdowns()">📄 Word</button>
+            <button onclick="openSimpleItin();closeDropdowns()">📝 Simple Itinerary (Word)</button>
           </div>
         </div>
         <!-- Share Online (code + password) -->
@@ -6224,6 +6225,240 @@ h2{font-family:'Playfair Display',serif;margin:2rem 0 1rem;font-size:1.4rem;bord
 }
 function printReport(){if(!tripData){toast('Generate first');return;}window.print();}
 
+// ══ SIMPLE ITINERARY (condensed day-by-day list: place, local name, address, Maps link) ══
+// Boils the full itinerary down to what you'd carry on a phone or paste into
+// a chat: one bullet per place to visit, with its local-language name,
+// address (when known) and a clickable Google Maps link. Meals other than
+// lunch/dinner spots, hotel logistics and generic transfers are dropped.
+function buildSimpleItinerary(t){
+  const days=[...(t.days||[])].sort((a,b)=>(a.dayNumber||0)-(b.dayNumber||0));
+  const meta=t._meta||{};
+  const norm=s=>(s||'').split(',')[0].trim().toLowerCase();
+  const hotels=t.hotels||[];
+  const route=(_deriveWaypointsFromDays(t)||t.waypoints||t.destinations||[]).map(r=>r.split(',')[0].trim()).filter(Boolean);
+  const hotelByText=text=>{
+    const raw=(text||'').toLowerCase();
+    if(!/check.?[- ]?in/.test(raw))return null;
+    return hotels.find(h=>{const hn=(h.name||'').toLowerCase().trim();return hn.length>=6&&raw.includes(hn);})||null;
+  };
+  const mapUrl=(a,city)=>{
+    const u=a.googleMapsUrl||'';
+    if(/^https?:\/\//.test(u)&&!/query=place\s*$/.test(u))return u;
+    return 'https://www.google.com/maps/search/?api=1&query='+encodeURIComponent(((a.name||'')+' '+(city||'')).trim());
+  };
+  const LANDMARK=/\b(airport|station|jetty|port|harbou?r|terminal|pier)\b/i;
+  // stayCity = where you're actually sleeping (tracked from hotel check-ins,
+  // falling back to the day's city label). Comparing against it — rather
+  // than against the previous day's label — is what stops a transfer day
+  // labelled with the OLD city (e.g. "Shanghai … Suzhou Transfer") from
+  // producing a second, spurious "Transfer to Suzhou" the next morning.
+  let stayCity=null,stayName='';
+  const stayRoute=[];
+  const noteStay=(name)=>{
+    const n=norm(name);
+    if(n===stayCity)return false;
+    stayCity=n;stayName=(name||'').split(',')[0].trim();
+    stayRoute.push(stayName);
+    return true;
+  };
+  const out=days.map((d,i)=>{
+    const city=(d.city||'').trim();
+    const nextCity=i<days.length-1?(days[i+1].city||'').trim():'';
+    const isLast=i===days.length-1;
+    const acts=d.activities||[];
+    const items=[];
+
+    // City-to-city move: prefer the hotel actually checked into that day;
+    // otherwise fall back to the day's city label, ignoring a one-day
+    // excursion that returns to where you're staying.
+    let stay=null;
+    for(const a of acts){if((a.type||'').toLowerCase()==='transport')continue;stay=hotelByText(a.name);if(stay)break;}
+    const hadStay=stayCity!==null;
+    let moveAfterSightseeing='';
+    if(stay){
+      // Checking into a new city's hotel means the move happens during
+      // this day (after the sightseeing), so the line goes just before "Stay".
+      if(noteStay(stay.city||city)&&hadStay)moveAfterSightseeing='Transfer to '+stayName;
+    }else if(!hadStay){
+      noteStay(city);
+    }else if(norm(city)!==stayCity&&!(nextCity&&norm(nextCity)===stayCity)){
+      noteStay(city);items.push({kind:'plain',text:'Transfer to '+stayName});
+    }
+
+    const seen=new Set();
+    acts.forEach(a=>{
+      const nm=(a.name||'').trim();
+      const type=(a.type||'').toLowerCase();
+      if(!nm)return;
+      if(/check.?[- ]?(in|out)/i.test(nm)||/^(hotel|accommodation)$/.test(type))return;
+      if(/breakfast/i.test(nm))return;
+      if(/^(return to|back to|free time|rest\b|relax at (the )?hotel|pack\b|luggage)/i.test(nm))return;
+      if(type==='transport'||type==='logistics'){
+        if(!isLast&&/^(arrive|arrival)/i.test(nm)&&LANDMARK.test(nm))items.push({kind:'plain',text:nm.replace(/\s+/g,' ')});
+        return;
+      }
+      const clean=cleanPlaceName(nm);
+      if(!clean||seen.has(clean.toLowerCase()))return;
+      const isMeal=/^(restaurant|food|meal|lunch|dinner|cafe)$/.test(type)||/^(lunch|dinner)\b/i.test(nm);
+      let label='';
+      if(isMeal){
+        // Hotel / "or nearby" meals aren't a real place to look up
+        const hotelWord=stay&&(stay.name||'').split(/\s+/)[0].toLowerCase();
+        if(/\b(hotel|or nearby|nearby dining|your hotel)\b/i.test(nm))return;
+        if(hotelWord&&hotelWord.length>=5&&clean.toLowerCase().includes(hotelWord))return;
+        const hr=parseInt((a.time||'').split(':')[0],10);
+        label=/^dinner/i.test(nm)||(!isNaN(hr)&&hr>=16)?'Dinner':'Lunch';
+      }
+      seen.add(clean.toLowerCase());
+      items.push({kind:'place',label,name:clean,nameZh:a.nameZh||'',address:a.address||'',url:mapUrl({...a,name:clean},city)});
+    });
+
+    if(moveAfterSightseeing)items.push({kind:'plain',text:moveAfterSightseeing});
+    if(stay)items.push({kind:'stay',name:stay.name,nameZh:stay.nameZh||'',address:stay.address||'',url:mapUrl({name:stay.name,googleMapsUrl:''},stay.city||city)});
+    if(isLast)items.push({kind:'plain',text:'Departure from '+(stayName||city.split(',')[0].trim())+' to '+(meta.homeCity||'home')});
+    if(!items.length)items.push({kind:'plain',text:'Free day'});
+    const dt=d.date?new Date(d.date+'T12:00:00').toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short'}):'';
+    return{heading:`Day ${d.dayNumber||i+1} – ${d.title||city}`,date:dt,items};
+  });
+
+  // The stay sequence is the truer route when it saw at least as many
+  // cities as the day labels did (a transfer day is often labelled with
+  // the city being LEFT, which hides the last city from day labels alone).
+  const finalRoute=stayRoute.length>=route.length?stayRoute:route;
+  const oneWay=finalRoute.length>1&&norm(finalRoute[0])!==norm(finalRoute[finalRoute.length-1]);
+  return{
+    title:(t.tripName||(t.destinations||[]).join(', ')||'Itinerary').replace(/\s+/g,' ').trim(),
+    subtitle:'Draft Itinerary',
+    route:finalRoute.length>1?finalRoute.join(' → ')+(oneWay?' (one-way)':''):(finalRoute[0]||''),
+    span:meta.start&&meta.end?`${fmtD(meta.start)} → ${fmtD(meta.end)}  ·  ${days.length} days`:`${days.length} days`,
+    days:out,
+    notes:[
+      'Opening days and hours change — check each attraction\'s closure day (many museums close on Mondays) before you go.',
+      'Each Google Maps link opens a search for that place; the pin can be saved to your own map.'
+    ]
+  };
+}
+
+function simpleItinHtml(m){
+  const H=s=>String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  const link=u=>`<a href="${H(u)}" target="_blank" rel="noopener" style="color:#1a56c4">Google Maps</a>`;
+  return `<div style="font-family:'DM Sans',sans-serif;color:#1A1208;line-height:1.55;font-size:.84rem">
+    <div style="font-family:'Playfair Display',serif;font-size:1.3rem;font-weight:600">${H(m.title)}</div>
+    <div style="font-size:.95rem;font-weight:600;margin-top:.1rem">${H(m.subtitle)}</div>
+    ${m.route?`<div style="color:#7A6F62;margin-bottom:.15rem">${H(m.route)}</div>`:''}
+    <div style="color:#7A6F62;font-size:.75rem;margin-bottom:.9rem">${H(m.span)}</div>
+    ${m.days.map(d=>`<div style="margin-bottom:.95rem">
+      <div style="font-family:'Playfair Display',serif;font-size:1rem;font-weight:600;border-bottom:1px solid #E8DFD0;padding-bottom:.2rem;margin-bottom:.3rem">${H(d.heading)}${d.date?` <span style="font-family:'DM Sans',sans-serif;font-size:.7rem;font-weight:400;color:#7A6F62">· ${H(d.date)}</span>`:''}</div>
+      <ul style="margin:0;padding-left:1.15rem">${d.items.map(it=>{
+        if(it.kind==='plain')return `<li>${H(it.text)}</li>`;
+        const lbl=it.kind==='stay'?'Stay: ':(it.label?it.label+': ':'');
+        return `<li style="margin-bottom:.4rem">${lbl}<strong>${H(it.name)}</strong>${it.nameZh?`<br>${H(it.nameZh)}`:''}${it.address?`<br><span style="color:#4A3F2F">Address: ${H(it.address)}</span>`:''}<br>${link(it.url)}</li>`;
+      }).join('')}</ul>
+    </div>`).join('')}
+    <div style="border-top:1px solid #E8DFD0;padding-top:.5rem;margin-top:.4rem"><strong>Notes</strong><ul style="margin:.2rem 0 0;padding-left:1.15rem">${m.notes.map(n=>`<li>${H(n)}</li>`).join('')}</ul></div>
+  </div>`;
+}
+
+// Minimal ZIP writer (STORE, no compression) — enough to build a .docx
+// in the browser with no library.
+function _zipStore(files){
+  const enc=new TextEncoder();
+  const crcTable=(()=>{const t=new Uint32Array(256);for(let n=0;n<256;n++){let c=n;for(let k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;t[n]=c>>>0;}return t;})();
+  const crc32=b=>{let c=0xFFFFFFFF;for(let i=0;i<b.length;i++)c=crcTable[(c^b[i])&0xFF]^(c>>>8);return(c^0xFFFFFFFF)>>>0;};
+  const now=new Date();
+  const dosTime=(now.getHours()<<11)|(now.getMinutes()<<5)|(now.getSeconds()>>1);
+  const dosDate=((now.getFullYear()-1980)<<9)|((now.getMonth()+1)<<5)|now.getDate();
+  const parts=[],central=[];let offset=0;
+  files.forEach(f=>{
+    const name=enc.encode(f.name),data=enc.encode(f.data),crc=crc32(data);
+    const lh=new DataView(new ArrayBuffer(30));
+    lh.setUint32(0,0x04034b50,true);lh.setUint16(4,20,true);lh.setUint16(6,0x0800,true);lh.setUint16(8,0,true);
+    lh.setUint16(10,dosTime,true);lh.setUint16(12,dosDate,true);lh.setUint32(14,crc,true);
+    lh.setUint32(18,data.length,true);lh.setUint32(22,data.length,true);lh.setUint16(26,name.length,true);lh.setUint16(28,0,true);
+    parts.push(new Uint8Array(lh.buffer),name,data);
+    const ch=new DataView(new ArrayBuffer(46));
+    ch.setUint32(0,0x02014b50,true);ch.setUint16(4,20,true);ch.setUint16(6,20,true);ch.setUint16(8,0x0800,true);ch.setUint16(10,0,true);
+    ch.setUint16(12,dosTime,true);ch.setUint16(14,dosDate,true);ch.setUint32(16,crc,true);
+    ch.setUint32(20,data.length,true);ch.setUint32(24,data.length,true);ch.setUint16(28,name.length,true);
+    ch.setUint32(42,offset,true);
+    central.push(new Uint8Array(ch.buffer),name);
+    offset+=30+name.length+data.length;
+  });
+  const cdSize=central.reduce((s,p)=>s+p.length,0);
+  const end=new DataView(new ArrayBuffer(22));
+  end.setUint32(0,0x06054b50,true);end.setUint16(8,files.length,true);end.setUint16(10,files.length,true);
+  end.setUint32(12,cdSize,true);end.setUint32(16,offset,true);
+  const all=[...parts,...central,new Uint8Array(end.buffer)];
+  const out=new Uint8Array(all.reduce((s,p)=>s+p.length,0));
+  let o=0;all.forEach(p=>{out.set(p,o);o+=p.length;});
+  return out;
+}
+
+function simpleItinDocx(m){
+  const X=s=>String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  const rels=[];
+  const run=(text,o={})=>`<w:r><w:rPr>${o.b?'<w:b/>':''}${o.i?'<w:i/>':''}${o.color?`<w:color w:val="${o.color}"/>`:''}${o.sz?`<w:sz w:val="${o.sz}"/><w:szCs w:val="${o.sz}"/>`:''}</w:rPr><w:t xml:space="preserve">${X(text)}</w:t></w:r>`;
+  const br='<w:r><w:br/></w:r>';
+  const hl=(url,text)=>{rels.push(url);return `<w:hyperlink r:id="rId${rels.length+2}" w:history="1"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr><w:t>${X(text)}</w:t></w:r></w:hyperlink>`;};
+  const para=(runs,style,bullet)=>`<w:p><w:pPr>${style?`<w:pStyle w:val="${style}"/>`:''}${bullet?'<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>':''}</w:pPr>${runs}</w:p>`;
+  let body='';
+  body+=para(run(m.title),'Title');
+  body+=para(run(m.subtitle,{b:true,sz:28}));
+  if(m.route)body+=para(run(m.route,{color:'595959'}));
+  body+=para(run(m.span,{color:'7F7F7F',sz:20}));
+  m.days.forEach(d=>{
+    body+=para(run(d.heading)+(d.date?run('  ·  '+d.date,{color:'7F7F7F',sz:18}):''),'Heading3');
+    d.items.forEach(it=>{
+      if(it.kind==='plain'){body+=para(run(it.text),'',true);return;}
+      const lbl=it.kind==='stay'?'Stay: ':(it.label?it.label+': ':'');
+      let r=(lbl?run(lbl):'')+run(it.name,{b:true});
+      if(it.nameZh)r+=br+run(it.nameZh);
+      if(it.address)r+=br+run('Address: '+it.address);
+      r+=br+hl(it.url,'Google Maps');
+      body+=para(r,'',true);
+    });
+  });
+  body+=para(run('Notes',{b:true}));
+  m.notes.forEach(n=>{body+=para(run(n),'',true);});
+  body+='<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr>';
+
+  const NS='xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"';
+  const HDR='<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n';
+  const documentXml=`${HDR}<w:document ${NS}><w:body>${body}</w:body></w:document>`;
+  const docRels=`${HDR}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>${rels.map((u,i)=>`<Relationship Id="rId${i+3}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="${X(u)}" TargetMode="External"/>`).join('')}</Relationships>`;
+  const stylesXml=`${HDR}<w:styles ${NS}><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="Microsoft YaHei" w:cs="Calibri"/><w:sz w:val="22"/><w:szCs w:val="22"/><w:lang w:val="en-GB" w:eastAsia="zh-CN"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="80" w:line="276" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/></w:style><w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:qFormat/><w:pPr><w:spacing w:after="60"/></w:pPr><w:rPr><w:b/><w:sz w:val="40"/><w:szCs w:val="40"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading3"><w:name w:val="heading 3"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:qFormat/><w:pPr><w:keepNext/><w:spacing w:before="280" w:after="80"/><w:outlineLvl w:val="2"/></w:pPr><w:rPr><w:b/><w:color w:val="1F3864"/><w:sz w:val="26"/><w:szCs w:val="26"/></w:rPr></w:style><w:style w:type="character" w:styleId="Hyperlink"><w:name w:val="Hyperlink"/><w:rPr><w:color w:val="0563C1"/><w:u w:val="single"/></w:rPr></w:style></w:styles>`;
+  const numberingXml=`${HDR}<w:numbering ${NS}><w:abstractNum w:abstractNumId="0"><w:multiLevelType w:val="hybridMultilevel"/><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="•"/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="540" w:hanging="270"/></w:pPr></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>`;
+  const contentTypes=`${HDR}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/></Types>`;
+  const rootRels=`${HDR}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`;
+  return _zipStore([
+    {name:'[Content_Types].xml',data:contentTypes},
+    {name:'_rels/.rels',data:rootRels},
+    {name:'word/document.xml',data:documentXml},
+    {name:'word/_rels/document.xml.rels',data:docRels},
+    {name:'word/styles.xml',data:stylesXml},
+    {name:'word/numbering.xml',data:numberingXml}
+  ]);
+}
+
+function openSimpleItin(){
+  if(!tripData?.days?.length){toast('Generate a trip first');return;}
+  syncItinEdits();
+  window._simpleItinModel=buildSimpleItinerary(tripData);
+  $('simple-itin-body').innerHTML=simpleItinHtml(window._simpleItinModel);
+  $('simple-itin-modal').classList.add('open');
+}
+function closeSimpleItin(){$('simple-itin-modal').classList.remove('open');}
+function downloadSimpleItinDocx(){
+  const m=window._simpleItinModel||buildSimpleItinerary(tripData);
+  const bytes=simpleItinDocx(m);
+  const name=(tripData.tripName||'Itinerary').replace(/[^a-zA-Z0-9]+/g,'_').replace(/^_+|_+$/g,'')+'_Simple_Itinerary_'+new Date().toISOString().slice(0,10)+'.docx';
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([bytes],{type:'application/vnd.openxmlformats-officedocument.wordprocessingml.document'}));
+  a.download=name;document.body.appendChild(a);a.click();a.remove();
+  setTimeout(()=>URL.revokeObjectURL(a.href),4000);
+  toast('✓ Simple itinerary saved as Word (.docx)');
+}
+
 function _exportStyles(){
   return `
     *{margin:0;padding:0;box-sizing:border-box}
@@ -8803,6 +9038,19 @@ CRITICAL: Return ONLY valid JSON — no markdown.
         <button class="btn btn-primary btn-sm" onclick="closeOnlineShareModal()">Done</button>
       </div>
       <div style="font-size:.63rem;color:var(--ink-ll);margin-top:.55rem;line-height:1.55">⚠ Send the <strong>password separately</strong> (e.g. via WhatsApp voice, SMS) — never in the same message as the link. Link valid ~180 days.</div>
+    </div>
+  </div>
+</div>
+
+<!-- ══ SIMPLE ITINERARY MODAL ══ -->
+<div class="modal-ov" id="simple-itin-modal" onclick="if(event.target===this)closeSimpleItin()">
+  <div class="modal-box" style="width:680px;max-height:88vh;display:flex;flex-direction:column">
+    <div class="modal-ttl">📝 Simple Itinerary <button onclick="closeSimpleItin()" style="background:none;border:none;cursor:pointer;font-size:1rem;color:var(--ink-ll)">✕</button></div>
+    <div class="modal-sub">A condensed day-by-day list with Google Maps links. Download it as an editable Word file.</div>
+    <div id="simple-itin-body" style="overflow-y:auto;flex:1;border:1px solid var(--border);border-radius:6px;padding:.9rem 1.1rem;background:#fff;margin:.5rem 0 .7rem"></div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost btn-sm" onclick="closeSimpleItin()">Close</button>
+      <button class="btn btn-teal btn-sm" onclick="downloadSimpleItinDocx()">📄 Download Word (.docx)</button>
     </div>
   </div>
 </div>
